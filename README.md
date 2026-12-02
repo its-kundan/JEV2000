@@ -1,113 +1,144 @@
-# System One Intelligent Support Router
+# Customer Support Routing
 
-**2,000 Destination Decision Engine** · Local Streamlit research POC
+An e-commerce support desk needs to send each incoming ticket to the right team across roughly 2,000 queues. Delays, inconsistent assignments and handoffs are expensive. The POC takes a message and, when available, its product and region. It returns a structured category, subcategory, destination and team, or a decision to send the ticket for human review.
 
-A support ticket passes through an eight-department classifier, queue retrieval, five typed questions, and a policy that chooses a destination or sends the ticket for human review. The entire routing and evaluation flow runs locally with a deterministic decision simulator. It requires no account, API key, or paid service.
+## How routing works
 
-## Run on macOS
+```text
+Message + optional product and region
+  → DistilBERT tokenizer and one local checkpoint
+  → destination logits
+  → product/region eligibility, temperature scaling, softmax and argmax
+  → confidence and context checks
+  → Pydantic routing response
+```
 
-Use Python 3.12 and run commands from this repository. The dashboard and the local baseline work without network access after dependency installation. DistilBERT needs its pretrained weights on the first training run.
+The flat head produces one score per stable destination ID. The catalog supplies the category, subcategory and team for that ID. Training can add an auxiliary subcategory loss by aggregating logits from the same flat head. This shares supervision across product/region variants without adding a second model or another checkpoint. Confirmed product and region constrain the eligible logits in the default configuration. Missing context still allows suggestions, and the policy can withhold assignment if a scope cannot be confirmed. A review response contains a reason and leaves the assignment fields empty. The engineer view retains the model's suggestions.
+
+The design follows the state-to-typed-decision concept in [TypeSafe's introduction to System One models and Jev](https://typesafe.ai/blog/introducing-system-one-models-and-jev). TypeSafe Jev uses a proprietary architecture, parallel sampler and RLCD training. This implementation uses local DistilBERT, supervised cross-entropy, and Python for selection and response validation. The former Jev simulator duplicated a mathematical operation and has been removed from the project.
+
+## Run locally
+
+Python 3.11 or 3.12 is suitable. The refactor was exercised with Python 3.12 on macOS CPU. PyTorch can select CUDA, Apple Silicon MPS or CPU according to availability. The initial standard model download requires network access. Subsequent routing uses local files without paid APIs.
+
+macOS
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-python3 -m pip install -r requirements.txt
-
-python3 -m data.generate_destinations
-python3 -m data.generate_tickets
-python3 -m src.baseline_model
-python3 -m src.train_distilbert
-python3 -m src.benchmarking
-python3 -m pytest
-python3 -m streamlit run app.py --server.address 127.0.0.1
+python -m pip install -r requirements.txt
 ```
 
-Open [Streamlit on port 8501](http://127.0.0.1:8501). For a baseline-only demo, skip neural training and run `python3 -m src.benchmarking --baseline-only`. The test suite trains and reloads a tiny checkpoint created from a local fixture for its neural smoke test. It needs neither a model download nor an account.
+Windows PowerShell
 
-### Training options and artifacts
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+```
+
+Generate and train if the workspace has no local learning artifacts
 
 ```sh
-# Train from a locally cached pretrained snapshot
-python3 -m src.train_distilbert --model .cache/distilbert --device cpu --batch-size 32
-
-# Freeze embeddings and the first five of six transformer blocks
-python3 -m src.train_distilbert --freeze-layers 5
-
-# One optimizer step with an available pretrained snapshot
-python3 -m src.train_distilbert --model .cache/distilbert --epochs 1 --max-steps 1
+python -m data.generate_tickets
+python -m src.train_decision --config '{"epochs":35,"batch_size":64,"lr":0.001,"max_length":64,"patience":8}'
+python -m streamlit run app.py
 ```
 
-The full run defaults to three epochs, AdamW at 2e-5, weight decay 0.01, sequence length 128, warmup and linear decay, gradient clipping at 1, a seeded sampler, and early stopping after two epochs without validation macro F1 improvement. The best validation checkpoint is restored via its saved weights. With zero frozen blocks, the embeddings and all six transformer blocks train along with the new classification layers. Freezing six blocks leaves the classification layers trainable.
+For Windows shells that alter inline JSON quoting, open **Fine-Tuning Lab** and configure the same settings there. Existing checkout users can launch Streamlit directly. In **Model Versions**, inspect a candidate and explicitly activate it. In the measured workspace, `v002` is the best starting checkpoint for the original taxonomy. Versions and datasets use independent counters.
 
-Auto device selection checks CUDA, MPS, then CPU. CPU can take several minutes or longer depending on hardware and batch size. MPS and CUDA can accelerate training when supported. The recorded run used macOS CPU. MPS and CUDA were unavailable in that run. The dashboard training lab launches the same CLI with a process lock and captures the CLI log.
+The measured initial runs warm-started from the existing department-trained DistilBERT supplied in the working copy. Reproduce that source with `python -m src.train_distilbert` if needed. With the department checkpoint available, reproduce the context-constrained initial run using
 
-- `data/generated/support_router/` contains the generated catalog and split CSVs. `config.yaml` sets the seed, ticket count, default shortlist size, and default confidence threshold.
-- `artifacts/support_router/models/` contains the trained baseline, initialized-head control, and best fine-tuned checkpoint. Step-capped checkpoints use a `_smoke` suffix.
-- `artifacts/support_router/logs/` holds per-epoch loss, accuracy, macro F1, learning rate, time, parameter count, and device.
-- `artifacts/support_router/metrics/` holds synthetic evaluation results and data fingerprints. Start with `benchmark.json`. Generated data and artifacts are Git-ignored.
+```sh
+python -m src.train_decision --source artifacts/support_router/models/distilbert --config '{"epochs":35,"batch_size":64,"lr":0.001,"max_length":64,"patience":8}'
+python -m src.learning_evaluation --version v002 > evaluation-v002.json
+python -m pytest -q
+```
 
-## Design and evaluation
+Use the candidate version printed by the training command for evaluation. Set `--device cpu`, `--device mps`, or `--device cuda` to request a particular device. The original unconstrained experiment can be reproduced with `context_constraint: false` inside the JSON configuration, learning rate `0.002`, and patience `6`. Local reports, datasets and model weights live under the Git-ignored `artifacts/learning/` directory. Set `SUPPORT_ROUTER_STORE` to use an independent store.
 
-The catalog has eight departments with five issue categories each. Each issue has a distinct queue for every combination of ten synthetic products and five regions. Each catalog entry includes a stable destination ID, team, description, supported issues, region, priority support, routing keywords, and active status.
+## Datasets and learning workflow
 
-The generator creates 12,000 synthetic tickets by default. Set `--count` between 240 and 12,000 to change the size. Six narrative templates each have dedicated issue paraphrases. Four entire narrative families go into training and one each into validation and test. The default produces **8,000 / 2,000 / 2,000** tickets. Both validation and test use unseen narrative syntax and phrasings. Product and region terms recur intentionally. Queue labels are combinations of issue, product and region. In the full synthetic set, each queue has four training examples, which is too sparse to draw conclusions about flat 2,000-way learning. Some tickets include secondary intents, ambiguous requests, misspellings, or urgency.
+The canonical JSONL format stores a ticket, state, typed routing question, selected choice, catalog reference, response, source, synthetic flag, annotation, update intent, split and the version that introduced the example. Choices can list a small subset of catalog IDs. Each record must select exactly one ID.
 
-1. **Classify.** The word unigram/bigram TF-IDF pipeline trains logistic regression on departments. DistilBERT trains on the same labels. The experiment includes the same pretrained encoder with its newly initialized head before any supervised updates.
-2. **Retrieve.** Filter active destinations by the predicted department and compute cosine similarity between the ticket and catalog documents. Catalog documents contain department, issue, description and support-team keywords defined per queue. The narrative paraphrases stay out of the catalog index. Add deterministic product and region match weights to rank the shortlist. Evaluation uses only ticket text and region as input. Gold IDs are used to score recall afterward.
-3. **Decide.** The typed layer outputs department, urgency, severity, escalation, and a destination ID from the shortlist. The simulator chooses the highest-ranked queue and applies text and retrieval rules for urgency, severity and review. Ties, insufficient overlap and some ambiguity cues trigger review. The simulator exposes no destination probability.
-4. **Apply policy.** Review is required if department confidence falls below the threshold, the decision disagrees with the department filter, the decision flags review, or validation fails. Output types and shortlist membership are checked before routing.
+```json
+{
+  "ticket_id": "DEMO-101",
+  "state": {"customer_message": "Checkout declined my card.", "product": "Atlas Cloud", "region": "APAC"},
+  "questions": [{
+    "question_id": "routing_destination",
+    "answer_type": "single_choice",
+    "catalog_version": "v001",
+    "choices": [{"id": "BILLING-PAYMENT-FAILURE-APAC-001", "selected": true}]
+  }],
+  "response": {
+    "category": "Billing", "subcategory": "Payment failure",
+    "destination_id": "BILLING-PAYMENT-FAILURE-APAC-001"
+  },
+  "source": "Handwritten demo",
+  "synthetic": true,
+  "annotation": "Single payment failure with confirmed scope",
+  "dataset_version": "v001",
+  "update_intent": "Initial import",
+  "split": "train"
+}
+```
 
-Validation fits scalar temperatures for baseline and fine-tuned logits. The initialized-head control retains temperature 1. The dashboard shows expected calibration error (ECE), multiclass Brier score (sum across classes), reliability curves, per-class scores and errors. A single validation family makes the calibration data sensitive to wording. Compare validation and test calibration to see how this transfers.
+CSV accepts `customer_message,destination_id,source,synthetic,annotation,split` and optional `ticket_id,product,region`. The wizard stamps the selected intent and published version. The tokenizer converts the state into tensors, and the registry converts the selected destination to an integer index for supervised training.
 
-The CLI evaluates common validation and test examples across models. Candidate recall@K is the share of test tickets for which the gold queue appears in the shortlist. Proposed accuracy ignores abstention. Conditional decision accuracy divides correct proposals by the number of tickets with the correct queue retrieved. End-to-end accuracy counts correct automatic routes over all tickets. Misrouting is the share of all tickets automatically sent to the wrong queue. Auto-route accuracy uses only automatically routed tickets as its denominator. The CLI measures warmed single-ticket classifier latency and a separate end-to-end latency sample. The K sweep reuses classifier scores and reports its narrower latency scope. The dashboard supports a threshold sweep with actual end-to-end timing on the same seeded sample.
+Use **Model Learning & Data Updates** to select one of five intents.
 
-### Recorded CPU benchmark
-
-The test split contained 2,000 synthetic tickets. DistilBERT trained for three epochs on arm64 macOS CPU using a batch size of 32 and all 66,959,624 trainable parameters. Epoch 1 had the best validation macro F1 (86.76%). The run took 373 seconds on this machine.
-
-| Department model | Test accuracy | Test macro F1 | Median inference | Test ECE before → after |
-| --- | ---: | ---: | ---: | ---: |
-| TF-IDF + Logistic Regression | 64.75% | 64.26% | 0.16 ms | 0.2134 → 0.1376 |
-| Pretrained DistilBERT + initialized head | 14.00% | 4.81% | 6.01 ms | 0.0019 → 0.0019 |
-| Fine-tuned DistilBERT | 88.05% | 88.07% | 6.20 ms | 0.0388 → 0.0388 |
-
-| Simulator routing at K=15, threshold 0.70 | Recall@15 | Correct proposal given retrieval | Auto-route coverage | Auto-route accuracy | Overall correct auto-route | Misrouted share |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| TF-IDF + Logistic Regression | 64.75% | 63.47% | 43.00% | 68.14% | 29.30% | 13.70% |
-| Fine-tuned DistilBERT | 88.05% | 65.59% | 64.00% | 69.45% | 44.45% | 19.55% |
-
-Recall stayed flat across K=5–50 in this synthetic run. Every test ticket names its product and region, which places its queue within the top five whenever the department is correct. The simulator still picked the wrong issue for some of those tickets. At the same threshold, DistilBERT sent more tickets automatically and misrouted a larger share of all tickets. Median end-to-end latency was 0.42 ms for the baseline and 6.14 ms for DistilBERT over 24 warmed local calls per model. Both sweeps recorded zero schema failures. The initialized head's low ECE reflects its near-uniform probabilities alongside poor accuracy. It offers little routing value.
-
-## Local typed decisions
-
-The **Local Jev-style Simulator** demonstrates structured decisions using explicit routing rules. The department and destination use closed sets of choices, urgency and review are booleans, and severity is an ordinal score from 1 to 5. Confidence comes from the local department classifier. The inspector shows the shortlist, typed questions, actual decision, and review reasons.
-
-TypeSafe's Jev is the hosted System One model that inspired this design. TypeSafe describes it as answering predefined questions with typed probabilities. JEPA refers to Joint-Embedding Predictive Architecture, a separate representation-learning concept. [TypeSafe announcement](https://typesafe.ai/blog/introducing-system-one-models-and-jev)
-
-## Manager demo · 10 minutes
-
-| Time | Page | What to show |
-| --- | --- | --- |
-| 0:00–1:15 | Executive Overview | Explain TypeSafe's System One concept. Follow the flow from ticket text to a typed routing action and show where the department classifier and decision backend fit. |
-| 1:15–2:15 | Dataset & Destinations | Open the hierarchy, search for `BILLING-DUPLICATE-CHARGE-APAC-001`, then show the family-held-out splits. Explain what the synthetic queue ID encodes. |
-| 2:15–3:45 | Model Fine-Tuning Lab | Show the three epochs, validation macro F1, selected checkpoint, trainable count and loss curves. Explain that the encoder starts pretrained and that the eight-class head starts random. |
-| 3:45–5:15 | Live Ticket Router | Start with “I was charged twice and I need an urgent refund.” Show how missing product or conflicting intent can leave the ticket in review. Then try “Atlas Cloud APAC: charged twice for one order.” Use APAC and a 0.70 threshold. Show the 2,000 → 250 → 15 funnel and the proposed queue. |
-| 5:15–6:30 | Decision Inspector | Show the structured input, typed questions, schema status, and validated decision. Explain how department probabilities and review rules affect the final action. |
-| 6:30–8:00 | Model Evaluation | Compare TF-IDF, the initialized-head control and fine-tuned DistilBERT. Inspect a confusion matrix and calibration plot on the same test set. |
-| 8:00–9:15 | Routing Experiments | Move K between 5 and 50, then run a confidence sweep. Discuss recall, conditional selection, coverage, errors and latency. Raising K can expose the correct queue without changing the simulator's highest-ranked proposal. |
-| 9:15–10:00 | Research Findings | Explain the synthetic-data limitations, the department bottleneck, and the next experiment with human-labeled tickets and broader retrieval. |
-
-### Likely technical questions
-
-| Question | Answer |
+| Intent | Effect |
 | --- | --- |
-| Why a hierarchy instead of a 2,000-class head? | The synthetic default has four training tickets per queue. Department supervision is denser, and queues can be added through metadata and retrieval. The trade-off is that a wrong department can exclude the right queue. |
-| Why DistilBERT, and what is fine-tuning? | It starts with a compact pretrained contextual encoder. Labeled support tickets update the new classification head and the unfrozen encoder using supervised cross-entropy. |
-| What exactly is Jev? | TypeSafe's hosted System One model gives typed probabilistic answers to predefined questions about supplied state. |
-| How does Jev relate to JEPA? | Jev is a vendor-hosted decision model. JEPA is a term for a representation-prediction architecture and learning objective. |
-| Can we fine-tune Jev? | Jev is a hosted service. The supervised training controls in this project apply to DistilBERT. |
-| How can we handle 2,000 choices? | Predict a department and retrieve a shortlist. Restrict the destination choice to the 5–50 retrieved candidates. |
-| Why measure retrieval separately? | If the gold queue is absent, no valid response can choose it. Conditional selection accuracy records errors that happen after the correct queue survives. |
-| What does calibration mean? | Among similar predictions tagged with 80% confidence, roughly 80% should be correct. Validation fits the temperature. The reliability plot and ECE measure transfer to the test split. |
-| What happens when confidence is high and the model is wrong? | The policy can still misroute a ticket. The dashboard reports those errors. Manual audits and real-data evaluation are needed to quantify that risk. |
-| What does the simulator demonstrate? | It demonstrates structured state, typed questions, shortlist constraints, and review rules. The local classifier supplies department probabilities. |
+| Add examples to an existing category | Choose an existing subcategory and queue within the category. Keep the output indices. |
+| Add examples to an existing subcategory | Add independently worded examples to its existing queues. Keep the output indices. |
+| Introduce a new category | Define category, subcategories, scope and teams. Append new destination indices. |
+| Introduce a new subcategory | Extend an existing category with one new issue and its queues. Append indices. |
+| Introduce a new routing destination | Add a distinguishable product/region scope under an existing issue. Append its index. |
+
+Each target needs independently worded train, validation and test examples. The wizard enforces catalog consistency, unique ticket IDs, normalization-based duplicate checks and a same-destination near-duplicate check across splits. Annotators should keep related paraphrases together and send fundamentally ambiguous or multi-intent tickets for review. The initial generator assigns entire template families to a split. That policy reduces template leakage and does not establish independence across underlying issue descriptions.
+
+A support engineer can override the suggestion and record why. The administrator can approve the pending feedback for later inclusion in a dataset. The approval itself performs no training. Streamlit navigation is a demonstration feature and provides no access control.
+
+## Checkpoints and evaluation
+
+The update job runs as a local subprocess with a cross-platform training lock. AdamW performs gradient updates from the selected parent checkpoint. Existing-label updates keep the classifier. When labels grow, the trainer copies the old classifier weights and biases into their original rows and initializes only the added rows. Historical replay samples destinations round by round. The wizard exposes learning rate, epochs, batch size, replay ratio, new-example weight, sequence length, frozen layers and early stopping. With the entire encoder frozen, the trainer caches encoder features and updates the head. With fewer frozen layers, gradients also update the unfrozen encoder blocks.
+
+Dataset snapshots contain the catalog, label registry, canonical splits and update manifest. Model snapshots contain tokenizer, checkpoint, registry, catalog, dataset digest, training configuration, metrics, timestamp and lineage. Activation checks checkpoint and snapshot compatibility. It changes a local pointer atomically. Activating a previous model rolls back to its own catalog. A taxonomy expansion starts from the latest registered label set so two snapshots cannot allocate the same output index to different labels.
+
+Evaluation compares parent and candidate on identical examples. It reports category, subcategory and destination accuracy, macro F1, top-K accuracy, per-class scores, latency, review rate and accuracy among assigned tickets. Update cohorts are held out separately. Unsupported parent labels appear as misses and are excluded from its calibration calculations. Model Evaluation shows category confusion and filtered destination errors. Confidence & Anomaly Analysis shows reliability, expected calibration error, coverage and selective accuracy. Temperature scaling uses validation data. High confidence alone cannot reliably identify unfamiliar or multi-intent requests.
+
+## Local experimental results
+
+The original catalog has 2,000 configured output labels. The initial training split contains 6,818 labeled examples across 1,948 destinations, and the test split contains 1,664 tickets across 1,664 destinations. Fifty-two destinations lack training examples, 336 lack test examples, and 207 have fewer than three training examples. The import set aside 1,807 multi-intent or unclear tickets. Each measured checkpoint can emit every class in its registry. Coverage is distinct from demonstrated predictive ability.
+
+| Checkpoint | Test cases | Category accuracy | Subcategory accuracy | Destination accuracy | Macro F1 | Top-5 | Review rate | Auto-routed accuracy |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `v001` unconstrained flat head | 1,664 | 82.93% | 32.03% | 0.96% | 0.002 | 3.37% | 100.00% | — |
+| `v002` context-constrained head | 1,664 | 80.83% | 43.21% | 43.21% | 0.357 | 84.31% | 80.77% | 60.63% |
+
+The `v002` checkpoint trained on CPU in 44.8 seconds, including feature encoding. Held-out median and P95 model scoring latency were 6.61 ms and 7.19 ms at batch size 1, excluding model loading. These timings describe the local run and machine.
+
+The offline TF-IDF baseline reached 62.80% category accuracy on the same test messages. It predicts departments and has no destination head.
+
+| Update candidate | Existing cohort, parent → candidate | Update cohort, parent → candidate | What happened at 0.70 |
+| --- | --- | --- | --- |
+| `v005` · Duplicate Payment, 2,001 outputs | 43.21% → 40.44% (1,664) | Unsupported → 2/3 ranked first | All three sent to review |
+| `v006` · Loyalty & Rewards, 2,004 outputs | 40.49% → 42.59% (1,667) | Unsupported → 0/3 first and 2/3 in top five | All three sent to review |
+| `v007` · Existing Billing payment failure, 2,000 outputs | 43.21% → 44.23% (1,664) | 0/1 → 0/1 ranked first | The update example went to review |
+| `v008` · UPI Payment Reversal, 2,005 outputs | 42.51% → 38.20% (1,670) | Unsupported → 1/1 ranked first | The update example went to review |
+
+Existing-cohort values are exact destination accuracy. The first Duplicate Payment run (`v003`) also ranked two of three update tickets first and dropped to 30.83% on the existing cohort. A stronger replay configuration reduced the regression in the repeat run. These update cohorts are exploratory and too small to establish reliable adaptation. The requested exact duplicate-charge demo message still went to human review.
+
+## Alternatives and limitations
+
+| Approach | Trade-off |
+| --- | --- |
+| Keyword rules | Simple to explain and inspect. Rules accumulate quickly as product language and categories change. |
+| TF-IDF and logistic regression | Low-cost offline comparison. Vocabulary overlap can limit generalization to paraphrases. The legacy benchmark remains available through `python -m src.baseline_model`. |
+| Generative LLM with structured output | Flexible when options change frequently. Adds generation latency and possible API cost, and needs schema and taxonomy validation. |
+| Single System One-inspired DistilBERT | One learned pass, fixed choices, typed results and controlled adaptation. Requires a managed registry and enough examples for each new label. |
+
+The seed catalog preserves the original IDs and eight categories. It has five Billing subcategories, below the requested 10–12. New issues can be added through the wizard without displacing the existing destinations. The fixed initial catalog ties many teams to synthetic products and regions, so unscoped messages can go to review. The English checkpoint has no multilingual evaluation. Synthetic benchmarks do not establish performance on historical customer tickets. Confidence and historical replay do not eliminate routing errors or forgetting.
+
+[Manager presentation and runbook](MANAGER_DEMO.md)

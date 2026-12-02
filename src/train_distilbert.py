@@ -1,5 +1,4 @@
 import argparse
-import fcntl
 import os
 import time
 from tempfile import TemporaryDirectory
@@ -8,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 import torch
+from filelock import FileLock, Timeout
 from sklearn.metrics import accuracy_score, f1_score
 from torch.utils.data import DataLoader
 from transformers import AutoModelForSequenceClassification, AutoTokenizer, get_linear_schedule_with_warmup
@@ -150,14 +150,13 @@ def main():
     if args.patience < 1:
         parser.error("Patience must be positive")
     LOGS.mkdir(parents=True, exist_ok=True)
-    with TRAIN_LOCK.open("a+") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            parser.exit(1, "A training job is already running.\n")
-        threads = int(os.environ.get("ROUTER_TORCH_THREADS", "4"))
-        torch.set_num_threads(threads)
-        device_run(lambda device: fit(args, device), args.device, args.seed)
+    try:
+        with FileLock(TRAIN_LOCK, timeout=0):
+            threads = int(os.environ.get("ROUTER_TORCH_THREADS", "4"))
+            torch.set_num_threads(threads)
+            device_run(lambda device: fit(args, device), args.device, args.seed)
+    except Timeout:
+        parser.exit(1, "A training job is already running.\n")
 
 
 if __name__ == "__main__":
